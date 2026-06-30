@@ -2,26 +2,33 @@
  * Find URL-level organic competitors for a domain via the SEMrush API.
  *
  * Pipeline:
- *   1. domain_organic     → top URLs for the target domain (by traffic)
- *   2. url_organic        → top keywords each URL ranks for
- *   3. phrase_organic     → for each keyword, which competitor domains/URLs also rank?
+ *   1a. If --urls given: use those URLs directly
+ *   1b. Otherwise: domain_organic snapshot → top URLs by traffic (fallback)
+ *   2.  For each URL: take top keywords from the domain_organic snapshot
+ *   3.  phrase_organic → for each (non-branded) keyword, which competitor domains/URLs rank?
  *
  * Outputs:
- *   output/<domain>-url-competitors.csv   — flat: url, keyword, competitor_domain, competitor_url, position
- *   output/<domain>-url-competitor-report.html  — self-contained per-URL tables
+ *   output/<domain>-url-competitors.csv        — flat CSV per keyword-competitor pair
+ *   output/<domain>-url-competitor-report.html — self-contained per-URL tables
  *
  * Usage:
- *   npx tsx src/find-url-competitors.ts --domain airindia.com --country in
- *   npx tsx src/find-url-competitors.ts --domain airindia.com --country in --top-urls 30 --top-kws 10
+ *   # Explicit URL list (recommended — most targeted)
+ *   npx tsx src/find-url-competitors.ts --domain airindia.com --country in \
+ *     --urls "https://airindia.com/in/en/book-flights,https://airindia.com/in/en/manage/web-checkin.html"
+ *
+ *   # Auto-discover top URLs from SEMrush (fallback)
+ *   npx tsx src/find-url-competitors.ts --domain airindia.com --country in --top-urls 30
  *
  * Flags:
- *   --domain <d>         target domain                         (required)
- *   --country <c>        SEMrush database code                 (default: us)
- *   --top-urls <N>       how many top URLs to analyse          (default: 20)
- *   --top-kws <N>        top N keywords per URL by volume      (default: 15)
- *   --top-competitors <N> top N competing domains per keyword  (default: 10)
- *   --output-dir <path>  where to write output files           (default: ./output)
- *   --no-html            skip HTML report generation
+ *   --domain <d>            target domain                              (required)
+ *   --country <c>           SEMrush database code                     (default: us)
+ *   --urls <u1,u2,...>      comma-separated list of URLs to analyse   (optional)
+ *   --brand-filter "a;b"    semicolon-separated brand terms to drop   (default: derived from domain)
+ *   --top-urls <N>          URLs to pick when --urls not given        (default: 20)
+ *   --top-kws <N>           top N keywords per URL by volume          (default: 15)
+ *   --top-competitors <N>   competitor results per keyword            (default: 10)
+ *   --output-dir <path>     where to write output files               (default: ./output)
+ *   --no-html               skip HTML report generation
  */
 
 import { readFileSync, writeFileSync, mkdirSync } from 'fs';
@@ -51,11 +58,24 @@ const GENERIC_DOMAINS = new Set([
 interface Args {
   domain: string;
   country: string;
+  inputUrls: string[];       // explicit URL list; empty = use fallback discovery
+  brandFilter: string[];     // keywords containing these terms are dropped
   topUrls: number;
   topKws: number;
   topCompetitors: number;
   outputDir: string;
   noHtml: boolean;
+}
+
+// Derive sensible default brand terms from the domain (e.g. "airindia.com" → ["air india", "airindia"])
+function defaultBrandTerms(domain: string): string[] {
+  const sld = domain.split('.')[0].toLowerCase(); // "airindia"
+  const spaced = sld.replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase(); // camelCase split
+  const terms = new Set([sld]);
+  if (spaced !== sld) terms.add(spaced);
+  // Also add space-separated version for joined words (airindia → air india)
+  // Simple heuristic: split on vowel boundaries isn't reliable; let the user override with --brand-filter
+  return Array.from(terms);
 }
 
 function parseArgs(): Args {
@@ -70,9 +90,19 @@ function parseArgs(): Args {
     console.error('Example: npx tsx src/find-url-competitors.ts --domain airindia.com --country in');
     process.exit(1);
   }
+  const urlsRaw = opt('--urls', '');
+  const inputUrls = urlsRaw ? urlsRaw.split(',').map(u => u.trim()).filter(Boolean) : [];
+
+  const filterRaw = opt('--brand-filter', '');
+  const brandFilter = filterRaw
+    ? filterRaw.split(';').map(s => s.trim().toLowerCase()).filter(Boolean)
+    : defaultBrandTerms(domain);
+
   return {
     domain,
     country: opt('--country', 'us')!,
+    inputUrls,
+    brandFilter,
     topUrls: parseInt(opt('--top-urls', '20')!, 10),
     topKws: parseInt(opt('--top-kws', '15')!, 10),
     topCompetitors: parseInt(opt('--top-competitors', '10')!, 10),
@@ -113,15 +143,25 @@ function parseSemicolon(text: string): string[][] {
   return lines.slice(1).map(l => l.split(';'));
 }
 
-// Step 1 + 2 combined: fetch domain_organic (keyword+URL rows), group by URL.
-// This mirrors the original aso-valuation-dashboard approach and works for any URL structure.
+type KwRow = { keyword: string; position: number; volume: number; cpc: number; traffic: number };
+
+// Drop keywords containing any brand term (case-insensitive substring match).
+// Branded queries tell us nothing about competitive landscape — competitors who
+// rank for "air india flights" are there because of the brand name, not because
+// they compete on the underlying travel intent.
+function filterBrandedKeywords(kws: KwRow[], brandTerms: string[]): KwRow[] {
+  if (brandTerms.length === 0) return kws;
+  const lowered = brandTerms.map(t => t.toLowerCase());
+  return kws.filter(r => !lowered.some(term => r.keyword.toLowerCase().includes(term)));
+}
+
+// Fetch domain_organic snapshot: keyword+URL rows grouped by URL.
+// Returns a map of normalisedUrl → sorted keyword list.
 async function fetchDomainSnapshot(
   apiKey: string,
   domain: string,
   country: string,
-  topUrls: number,
-  topKwsPerUrl: number
-): Promise<Map<string, Array<{ keyword: string; position: number; volume: number; cpc: number; traffic: number }>>> {
+): Promise<Map<string, KwRow[]>> {
   console.log(`  fetching domain_organic snapshot for ${domain} [${country}] (up to 10k rows)...`);
   const text = await semrushGet({
     type: 'domain_organic',
@@ -144,11 +184,7 @@ async function fetchDomainSnapshot(
   const iUrl = header.indexOf('Url');
   const iTr  = header.indexOf('Traffic');
 
-  // Group by URL, tracking traffic sum per URL for ranking
-  const byUrl = new Map<string, {
-    traffic: number;
-    kws: Array<{ keyword: string; position: number; volume: number; cpc: number; traffic: number }>;
-  }>();
+  const byUrl = new Map<string, { traffic: number; kws: KwRow[] }>();
 
   for (let i = 1; i < lines.length; i++) {
     const c = lines[i].split(';');
@@ -157,14 +193,11 @@ async function fetchDomainSnapshot(
     const keyword = c[iPad];
     if (!keyword || keyword === 'Keyword') continue;
 
-    // Normalise URL to path (drop protocol/host added by SEMrush)
     let normUrl: string;
     try {
       const u = new URL(rawUrl.startsWith('http') ? rawUrl : `https://${rawUrl}`);
       normUrl = `${u.hostname}${u.pathname}`.replace(/\/$/, '') || rawUrl;
-    } catch {
-      normUrl = rawUrl;
-    }
+    } catch { normUrl = rawUrl; }
 
     const traffic = parseFloat(c[iTr]) || 0;
     const entry = byUrl.get(normUrl) ?? { traffic: 0, kws: [] };
@@ -172,28 +205,36 @@ async function fetchDomainSnapshot(
     entry.kws.push({
       keyword,
       position: parseInt(c[iPos], 10) || 99,
-      volume: parseInt(c[iVol], 10) || 0,
-      cpc: parseFloat(c[iCpc]) || 0,
+      volume:   parseInt(c[iVol], 10) || 0,
+      cpc:      parseFloat(c[iCpc]) || 0,
       traffic,
     });
     byUrl.set(normUrl, entry);
   }
 
-  // Pick topUrls by traffic, then topKwsPerUrl by volume per URL
-  const sorted = Array.from(byUrl.entries())
-    .sort((a, b) => b[1].traffic - a[1].traffic)
-    .slice(0, topUrls);
-
-  const out = new Map<string, Array<{ keyword: string; position: number; volume: number; cpc: number; traffic: number }>>();
-  for (const [url, { kws }] of sorted) {
-    const topKws = kws
-      .sort((a, b) => b.volume - a.volume)
-      .slice(0, topKwsPerUrl);
-    out.set(url, topKws);
+  console.log(`  ${byUrl.size} unique URLs found in snapshot`);
+  const out = new Map<string, KwRow[]>();
+  for (const [url, { kws }] of byUrl) {
+    out.set(url, kws.sort((a, b) => b.volume - a.volume));
   }
-
-  console.log(`  ${byUrl.size} unique URLs in snapshot, analysing top ${out.size}`);
   return out;
+}
+
+// Normalise a user-supplied URL to host+path form (no protocol, no trailing slash).
+function normaliseUrl(raw: string, domain: string): string {
+  const withProto = raw.startsWith('http') ? raw : `https://${domain}${raw.startsWith('/') ? raw : '/' + raw}`;
+  try {
+    const u = new URL(withProto);
+    return `${u.hostname}${u.pathname}`.replace(/\/$/, '') || withProto;
+  } catch { return raw; }
+}
+
+// Look up a URL in the snapshot, trying www / non-www variants automatically.
+function snapshotLookup(snapshot: Map<string, KwRow[]>, norm: string): KwRow[] | undefined {
+  if (snapshot.has(norm)) return snapshot.get(norm);
+  // try toggling www
+  const alt = norm.startsWith('www.') ? norm.slice(4) : `www.${norm}`;
+  return snapshot.get(alt);
 }
 
 // Step 3: for a keyword, get which domains/URLs also rank
@@ -394,14 +435,56 @@ async function main(): Promise<void> {
   const apiKey = loadApiKey();
 
   console.log(`\nURL-level competitor mining for ${args.domain} [${args.country}]`);
-  console.log(`  top-urls=${args.topUrls}  top-kws=${args.topKws}  top-competitors=${args.topCompetitors}\n`);
+  console.log(`  brand-filter=[${args.brandFilter.join(', ')}]`);
+  if (args.inputUrls.length > 0) {
+    console.log(`  mode=explicit-urls  count=${args.inputUrls.length}`);
+  } else {
+    console.log(`  mode=auto-discover  top-urls=${args.topUrls}`);
+  }
+  console.log(`  top-kws=${args.topKws}  top-competitors=${args.topCompetitors}\n`);
 
-  // Step 1+2: get top URLs and their keywords from domain_organic snapshot
-  const urlKwMap = await fetchDomainSnapshot(apiKey, args.domain, args.country, args.topUrls, args.topKws);
-  if (urlKwMap.size === 0) {
-    console.error('No URL/keyword data found. Check domain and country code.');
+  // Always fetch the snapshot — needed for keywords regardless of URL source
+  const snapshot = await fetchDomainSnapshot(apiKey, args.domain, args.country);
+  if (snapshot.size === 0) {
+    console.error('No keyword data found. Check domain and country code.');
     process.exit(1);
   }
+
+  // Build the URL → keywords map: explicit list takes priority, fallback to top-N by traffic
+  let urlKwMap: Map<string, KwRow[]>;
+  if (args.inputUrls.length > 0) {
+    urlKwMap = new Map();
+    for (const raw of args.inputUrls) {
+      const norm = normaliseUrl(raw, args.domain);
+      const kws = snapshotLookup(snapshot, norm);
+      if (kws) {
+        urlKwMap.set(norm, kws.slice(0, args.topKws));
+      } else {
+        console.warn(`  warning: no keyword data in snapshot for "${raw}" — skipping`);
+      }
+    }
+    if (urlKwMap.size === 0) {
+      console.error('None of the supplied URLs matched snapshot data. Check URL paths match exactly.');
+      process.exit(1);
+    }
+  } else {
+    // Fallback: pick top-N URLs by summed traffic
+    const ranked = Array.from(snapshot.entries())
+      .map(([url, kws]) => ({ url, traffic: kws.reduce((s, k) => s + k.traffic, 0), kws }))
+      .sort((a, b) => b.traffic - a.traffic)
+      .slice(0, args.topUrls);
+    urlKwMap = new Map(ranked.map(r => [r.url, r.kws.slice(0, args.topKws)]));
+    console.log(`  selected top ${urlKwMap.size} URLs by organic traffic\n`);
+  }
+
+  // Apply brand filter to keywords before querying competitors
+  for (const [url, kws] of urlKwMap) {
+    const filtered = filterBrandedKeywords(kws, args.brandFilter);
+    const dropped = kws.length - filtered.length;
+    if (dropped > 0) console.log(`  ${url}: dropped ${dropped} branded keywords`);
+    urlKwMap.set(url, filtered);
+  }
+
   console.log(`\nQuerying phrase_organic for competitor URLs...\n`);
 
   const results: UrlResult[] = [];
@@ -409,7 +492,8 @@ async function main(): Promise<void> {
 
   for (let i = 0; i < urlEntries.length; i++) {
     const [url, kwData] = urlEntries[i];
-    const traffic = kwData.reduce((s, k) => s + k.traffic, 0);
+    const snapshotKws = snapshot.get(url) ?? [];
+    const traffic = snapshotKws.reduce((s, k) => s + k.traffic, 0);
     console.log(`[${i + 1}/${urlEntries.length}] ${url}  (${kwData.length} kws)`);
 
     // Step 3: for each keyword, find competing domains/URLs
