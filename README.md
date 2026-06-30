@@ -104,6 +104,59 @@ The `selected` column is `Y` for the top N competitors and `N` for the rest. You
 
 ---
 
+---
+
+## Script 2: URL-level competitor mining
+
+`src/find-url-competitors.ts` goes deeper — for each top URL of the domain, it finds which competitor domains and URLs rank for the same keywords.
+
+**Pipeline:**
+1. `domain_organic` → top URLs for the target domain (by traffic)
+2. `url_organic` → top keywords each URL ranks for
+3. `phrase_organic` → for each keyword, which competitor domains/URLs also appear in SERPs?
+
+### Usage
+
+```bash
+npx tsx src/find-url-competitors.ts --domain airindia.com --country in
+```
+
+### Examples
+
+```bash
+# Air India, India database (default: top 20 URLs, 15 keywords each)
+npx tsx src/find-url-competitors.ts --domain airindia.com --country in
+
+# Wider sweep — top 50 URLs, 20 keywords per URL
+npx tsx src/find-url-competitors.ts --domain airindia.com --country in --top-urls 50 --top-kws 20
+
+# Skip HTML, just generate CSV
+npx tsx src/find-url-competitors.ts --domain airindia.com --country in --no-html
+```
+
+### All flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--domain <d>` | *(required)* | Target domain |
+| `--country <c>` | `us` | SEMrush database code |
+| `--top-urls <N>` | `20` | How many top URLs to analyse (by organic traffic) |
+| `--top-kws <N>` | `15` | Top N keywords per URL (by search volume) |
+| `--top-competitors <N>` | `10` | How many competitor results to fetch per keyword |
+| `--output-dir <path>` | `./output` | Where to write output files |
+| `--no-html` | off | Skip HTML report, only write CSV |
+
+### Outputs
+
+| File | Contents |
+|------|----------|
+| `<domain>-url-competitors.csv` | Flat: customer_url, keyword, volume, cpc, customer_position, competitor_domain, competitor_url, competitor_position |
+| `<domain>-url-competitor-report.html` | Per-URL tables: for each URL, shows keywords and which competitor domains/URLs rank for each keyword |
+
+> **API budget note:** This script makes `top-urls × top-kws` calls to `phrase_organic`. For defaults (20 URLs × 15 keywords = 300 calls), expect ~2–3 minutes and ~300 API units. Increase `--top-kws` carefully.
+
+---
+
 ## Column definitions
 
 | Column | Description |
